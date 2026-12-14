@@ -1,86 +1,72 @@
-name: "KiCad CI/CD"
-
-# Controls when the action will run. Triggers the workflow on push or pull request
-# events but only for the master branch
+name: Release assets
 on:
   push:
-    paths:
-      - '$BOARD_NAME/*.kicad_sch'
-      - '$BOARD_NAME/*.kicad_pcb'
-      - '$BOARD_NAME/*.kibot.yaml'
-      - '$BOARD_NAME/Makefile'
-      - '.github/workflows/release.yml'
+    branches: ['main', 'ci/**']
+    tags: ['v*', 'rev*']
   pull_request:
-    paths:
-      - '$BOARD_NAME/*.kicad_sch'
-      - '$BOARD_NAME/*.kicad_pcb'
-      - '$BOARD_NAME/*.kibot.yaml'
-      - '$BOARD_NAME/Makefile'
-      - '.github/workflows/release.yml'
-
-env:
-  BOARD_NAME: Horticulture-LED
-# A workflow run is made up of one or more jobs that can run sequentially or in parallel
+  workflow_dispatch:
+permissions:
+  contents: write
 jobs:
-  Fabrication:
+  kibot:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
-    - uses: INTI-CMNB/KiBot@v2_k8
-      with:
-        # Required - kibot config file
-        config: ${{env.BOARD_NAME}}/standard_pcb.kibot.yaml
-        # optional - prefix to output defined in config
-        dir: output
-        # optional - schematic file
-        schema: "${{env.BOARD_NAME}}/${{env.BOARD_NAME}}.kicad_sch"
-        # optional - PCB design file
-        board: '${{env.BOARD_NAME}}/${{env.BOARD_NAME}}.kicad_pcb'
-    - name: Retrieve results
-      if: ${{ always() }}
-      uses: actions/upload-artifact@v4
-      with:
-        name: Fabrication
-        path: |
-          output/
-        if-no-files-found: warn
-    - name: Prepare release files
-      run: |
-        cd output
-        cp Gerbers -R /tmp/Plot
-        cp Schematic.pdf /tmp/Schematic-${{env.BOARD_NAME}}-PCB.pdf
-        cp BoM/*ibom* /tmp/iBom-${{env.BOARD_NAME}}-PCB.html
-        cp BoM/*xlsx /tmp/${{env.BOARD_NAME}}-PCB-BoM.xlsx
-        cp 3D/*.step /tmp/${{env.BOARD_NAME}}-PCB.step
-        cp board_img/* /tmp/
-        cp ${{env.BOARD_NAME}}-drc* /tmp
-        cp ${{env.BOARD_NAME}}-erc* /tmp
-        cp ${{env.BOARD_NAME}}-F_Silkscreen.dxf /tmp
-        cd /tmp
-        zip -r Plot-${{env.BOARD_NAME}}-PCB.zip Plot
-        zip -r ${{env.BOARD_NAME}}-drc.zip ${{env.BOARD_NAME}}-drc*
-        zip -r ${{env.BOARD_NAME}}-erc.zip ${{env.BOARD_NAME}}-erc*
-        echo prepared for release
-    - name: Release
-      uses: softprops/action-gh-release@v2
-      if: startsWith(github.ref, 'refs/tags/')
-      with:
-        files: |
-          /tmp/Plot-${{env.BOARD_NAME}}-PCB.zip
-          /tmp/Schematic-${{env.BOARD_NAME}}-PCB.pdf
-          /tmp/iBom-${{env.BOARD_NAME}}-PCB.html
-          /tmp/${{env.BOARD_NAME}}-PCB.step
-          /tmp/${{env.BOARD_NAME}}-PCB-BoM.xlsx
-          /tmp/${{env.BOARD_NAME}}-top.jpg
-          /tmp/${{env.BOARD_NAME}}-top.svg
-          /tmp/${{env.BOARD_NAME}}-bottom.jpg
-          /tmp/${{env.BOARD_NAME}}-bottom.svg
-          /tmp/${{env.BOARD_NAME}}-erc.zip
-          /tmp/${{env.BOARD_NAME}}-drc.zip
-          /tmp/${{env.BOARD_NAME}}-F_Silkscreen.dxf
-
-        prerelease: true
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-
+      - uses: actions/checkout@v7
+      - name: Generate files with KiBot
+        uses: INTI-CMNB/KiBot@v2_k10
+        with:
+          config: Horticulture-LED/Horticulture-LED.kibot.yaml
+          dir: output
+          schema: Horticulture-LED/Horticulture-LED.kicad_sch
+          board: Horticulture-LED/Horticulture-LED.kicad_pcb
+      - name: Package assets
+        run: |
+          # KiBot runs as root in docker: output is root-owned
+          sudo chown -R "$USER" . 2>/dev/null || true
+          sudo sed -i '1s/LCSC$/LCSC Part #/; 1s/,LCSC"$/,LCSC Part #"/; 1s/"LCSC"$/"LCSC Part #"/' output/JLCPCB_KiBot/*_jlcpcb_bom.csv || true
+          cd output && zip -r ../Horticulture-LED-kibot-all.zip .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Horticulture-LED-kibot
+          path: |
+            Horticulture-LED-kibot-all.zip
+            output/JLCPCB/*.zip
+            output/JLCPCB_KiBot/*
+            output/PCBWay/*.zip
+            output/Elecrow/*.zip
+            output/FusionPCB/*.zip
+            output/**/*.pdf
+            output/3D/*
+            output/BOM/*
+            output/iBoM/*
+      - name: Update README renders in docs/
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          mkdir -p docs
+          cp output/3D/*3D_top_*.png docs/pcb-top.png
+          cp output/3D/*3D_bottom_*.png docs/pcb-bottom.png
+          cp output/3D/*3D_angled_*.png docs/pcb-angled.png
+          p=$(ls output/3D/*perspective*.png 2>/dev/null | head -1); [ -n "$p" ] && cp "$p" docs/pcb-perspective.png || true
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs
+          git diff --cached --quiet || { git commit -m "docs: update 3D renders [skip ci]" && git push; }
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [kibot]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { path: dl }
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            dl/Horticulture-LED-kibot/Horticulture-LED-kibot-all.zip
+            dl/Horticulture-LED-kibot/output/JLCPCB/*.zip
+            dl/Horticulture-LED-kibot/output/JLCPCB_KiBot/*
+            dl/Horticulture-LED-kibot/output/PCBWay/*.zip
+            dl/Horticulture-LED-kibot/output/Elecrow/*.zip
+            dl/Horticulture-LED-kibot/output/FusionPCB/*.zip
+            dl/Horticulture-LED-kibot/output/BOM/*
+            dl/Horticulture-LED-kibot/output/PDF/*
+            dl/Horticulture-LED-kibot/output/3D/*

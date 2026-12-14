@@ -26,3 +26,7 @@ prod/
 # Exported BOM files
 *.xml
 *.csv
+*-backups/
+output/
+*.lck
+*.kicad_prl
